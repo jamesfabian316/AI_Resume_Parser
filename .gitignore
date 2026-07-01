@@ -25,6 +25,7 @@ Thumbs.db
 
 # Ignore coverage reports
 coverage/
+.pytest_cache/
 
 # Ignore dependency directories
 vendor/
