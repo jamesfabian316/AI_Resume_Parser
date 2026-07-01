@@ -792,3 +792,75 @@ input[type='file'] {
 		font-size: 0.9rem;
 	}
 }
+
+/* Drag-and-drop active state */
+.file-label.dragover {
+	background: var(--hover-bg);
+	border-color: var(--primary-color);
+}
+
+/* Upload error banner */
+.upload-errors {
+	margin-bottom: var(--spacing-lg);
+}
+
+.error-banner {
+	background: rgba(245, 101, 101, 0.1);
+	border: 1px solid var(--danger-color);
+	border-radius: var(--border-radius-md);
+	padding: var(--spacing-md) var(--spacing-lg);
+	color: var(--text-color);
+}
+
+.error-banner i {
+	color: var(--danger-color);
+	margin-right: var(--spacing-sm);
+}
+
+.error-banner ul {
+	margin: var(--spacing-sm) 0 0 var(--spacing-lg);
+}
+
+/* Empty / no-result states */
+.summary-table .no-results,
+.details-content li.empty {
+	color: var(--text-color);
+	opacity: 0.7;
+	font-style: italic;
+}
+
+.details-content li.empty:before {
+	content: '';
+}
+
+/* Skill match indicators */
+.matching-skills {
+	color: var(--success-color);
+	font-weight: 500;
+}
+
+.missing-skills {
+	color: var(--danger-color);
+}
+
+.no-match {
+	color: var(--danger-color);
+	opacity: 0.8;
+}
+
+.no-missing {
+	color: var(--success-color);
+}
+
+.match-count .perfect-match {
+	display: inline-block;
+	background: var(--success-color);
+	color: white;
+	padding: var(--spacing-xs) var(--spacing-sm);
+	border-radius: var(--border-radius-full);
+	font-weight: 600;
+}
+
+.skill-tag.matching {
+	background: var(--success-color);
+}

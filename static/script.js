@@ -5,6 +5,9 @@ let uploadInProgress = false
 let currentFiles = new DataTransfer() // Store current file selection
 let lastToggledDetails = null // Track last toggled details row
 
+const MAX_FILES = 20
+const allowed_extensions = ['pdf', 'docx']
+
 // Debounce function for performance optimization
 function debounce(func, wait) {
 	let timeout
@@ -18,16 +21,17 @@ function debounce(func, wait) {
 	}
 }
 
-// Memoize function for caching results
-function memoize(fn) {
-	const cache = new Map()
-	return (...args) => {
-		const key = JSON.stringify(args)
-		if (cache.has(key)) return cache.get(key)
-		const result = fn(...args)
-		cache.set(key, result)
-		return result
-	}
+// Escape untrusted text before inserting it into innerHTML. Resume content is
+// attacker-controlled (a PDF/DOCX can contain anything), so every interpolated
+// value must be escaped to prevent DOM-based XSS.
+function escapeHtml(value) {
+	if (value === null || value === undefined) return ''
+	return String(value)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;')
 }
 
 // DOM Elements
@@ -44,10 +48,17 @@ const showMatchingOnlyCheckbox = document.getElementById('showMatchingOnly')
 const submitButton = document.querySelector('.submit-btn')
 const selectedFilesContainer = document.getElementById('selectedFiles')
 
-// Add new element for summary table
+// Containers for upload errors and the results table.
+const errorsContainer = document.createElement('div')
+errorsContainer.className = 'upload-errors'
+resultDiv.insertBefore(errorsContainer, parsedDataDiv)
+
 const summaryTableContainer = document.createElement('div')
 summaryTableContainer.className = 'summary-table-container'
 resultDiv.insertBefore(summaryTableContainer, parsedDataDiv)
+
+// The static results grid is unused; keep it hidden.
+if (parsedDataDiv) parsedDataDiv.style.display = 'none'
 
 // Hide loading overlay once the page loads
 window.addEventListener('load', () => {
@@ -60,27 +71,21 @@ const fileLabel = document.querySelector('.file-label')
 fileLabel.addEventListener('dragover', (e) => {
 	e.preventDefault()
 	e.stopPropagation()
-	fileLabel.style.borderColor = '#3498db'
-	fileLabel.style.background = '#edf2f7'
+	fileLabel.classList.add('dragover')
 })
 
 fileLabel.addEventListener('dragleave', (e) => {
 	e.preventDefault()
 	e.stopPropagation()
-	fileLabel.style.borderColor = '#cbd5e0'
-	fileLabel.style.background = '#e2e8f0'
+	fileLabel.classList.remove('dragover')
 })
 
 fileLabel.addEventListener('drop', (e) => {
 	e.preventDefault()
 	e.stopPropagation()
-	fileLabel.style.borderColor = '#cbd5e0'
-	fileLabel.style.background = '#e2e8f0'
+	fileLabel.classList.remove('dragover')
 
-	const dt = new DataTransfer()
 	let files = []
-
-	// Handle both files and directory items
 	if (e.dataTransfer.items) {
 		files = [...e.dataTransfer.items]
 			.filter((item) => item.kind === 'file')
@@ -89,42 +94,32 @@ fileLabel.addEventListener('drop', (e) => {
 		files = [...e.dataTransfer.files]
 	}
 
-	if (files.length > 50) {
-		alert('You can only select up to 50 files.')
-		return
+	if (handleFiles(files)) {
+		fileInput.files = currentFiles.files
+		updateFileDisplay()
 	}
-
-	// Add dropped files to input
-	files.forEach((file) => {
-		if (file && allowed_extensions.includes(file.name.split('.').pop().toLowerCase())) {
-			dt.items.add(file)
-		}
-	})
-
-	fileInput.files = dt.files
-	// Trigger change event manually
-	fileInput.dispatchEvent(new Event('change'))
 })
-
-// Define allowed extensions
-const allowed_extensions = ['pdf', 'docx']
 
 // Optimize file handling
 const handleFiles = (files) => {
-	if (files.length + currentFiles.files.length > 50) {
-		alert('You can only select up to 50 files in total.')
-		return false
-	}
+	const validFiles = Array.from(files).filter(
+		(file) => file && allowed_extensions.includes(file.name.split('.').pop().toLowerCase())
+	)
 
-	const newFiles = Array.from(files).filter((file) => {
+	const newFiles = validFiles.filter((file) => {
 		const isDuplicate = Array.from(currentFiles.files).some(
 			(existing) =>
 				existing.name === file.name &&
 				existing.size === file.size &&
 				existing.lastModified === file.lastModified
 		)
-		return !isDuplicate && allowed_extensions.includes(file.name.split('.').pop().toLowerCase())
+		return !isDuplicate
 	})
+
+	if (newFiles.length + currentFiles.files.length > MAX_FILES) {
+		alert(`You can only select up to ${MAX_FILES} files in total.`)
+		return false
+	}
 
 	newFiles.forEach((file) => currentFiles.items.add(file))
 	return true
@@ -135,34 +130,31 @@ const updateFileDisplay = () => {
 	const fragment = document.createDocumentFragment()
 	const files = Array.from(currentFiles.files)
 
-	// Add file count header
 	const fileCount = document.createElement('div')
 	fileCount.className = 'file-count'
 	fileCount.innerHTML = `
-		<div>Selected Files <span>(${files.length}/50)</span></div>
+		<div>Selected Files <span>(${files.length}/${MAX_FILES})</span></div>
 		${
 			files.length > 0
-				? '<button type="button" onclick="clearAllFiles()" class="remove-file">Clear All</button>'
+				? '<button type="button" data-action="clear" class="remove-file">Clear All</button>'
 				: ''
 		}
 	`
 	fragment.appendChild(fileCount)
 
-	// Create container for file items
 	const fileItemsContainer = document.createElement('div')
 	fileItemsContainer.className = 'file-items-container'
 
-	// Add individual file items
 	files.forEach((file, index) => {
 		const fileItem = document.createElement('div')
 		fileItem.className = 'file-item'
 		fileItem.innerHTML = `
-			<span class="file-name" title="${file.name}">
+			<span class="file-name" title="${escapeHtml(file.name)}">
 				<i class="fas fa-file-alt"></i>
-				${file.name}
+				${escapeHtml(file.name)}
 				<small>(${formatFileSize(file.size)})</small>
 			</span>
-			<button type="button" class="remove-file" data-index="${index}" onclick="removeFile(${index})">
+			<button type="button" class="remove-file" data-action="remove" data-index="${index}">
 				<i class="fas fa-times"></i>
 			</button>
 		`
@@ -173,7 +165,6 @@ const updateFileDisplay = () => {
 	selectedFilesContainer.innerHTML = ''
 	selectedFilesContainer.appendChild(fragment)
 
-	// Update submit button text and state
 	submitButton.innerHTML =
 		files.length > 0
 			? `<i class="fas fa-robot"></i><span>Analyze ${files.length} Resume${
@@ -182,6 +173,19 @@ const updateFileDisplay = () => {
 			: '<i class="fas fa-robot"></i><span>Analyze Resumes</span>'
 	submitButton.disabled = files.length === 0
 }
+
+// Delegated handlers for the dynamically rendered file list.
+selectedFilesContainer.addEventListener('click', (e) => {
+	const clearBtn = e.target.closest('[data-action="clear"]')
+	if (clearBtn) {
+		clearAllFiles()
+		return
+	}
+	const removeBtn = e.target.closest('[data-action="remove"]')
+	if (removeBtn) {
+		removeFile(Number(removeBtn.dataset.index))
+	}
+})
 
 // Format file size
 function formatFileSize(bytes) {
@@ -210,9 +214,8 @@ function clearAllFiles() {
 	updateFileDisplay()
 }
 
-// Memoized version of calculateMatchScore
-const calculateMatchScore = memoize((resume) => {
-	if (!resume || !resume.skills || !Array.isArray(resume.skills)) {
+function calculateMatchScore(resume) {
+	if (!resume || !Array.isArray(resume.skills)) {
 		console.error('Invalid resume data:', resume)
 		return {
 			score: 0,
@@ -235,9 +238,6 @@ const calculateMatchScore = memoize((resume) => {
 		)
 	)
 
-	console.log('Resume Skills (normalized):', Array.from(normalizedResumeSkills))
-	console.log('Required Skills:', Array.from(selectedSkills))
-
 	const matches = []
 	const missingSkills = []
 
@@ -249,7 +249,6 @@ const calculateMatchScore = memoize((resume) => {
 
 		if (normalizedResumeSkills.has(normalizedSkill)) {
 			matches.push(requiredSkill)
-			console.log(`Found exact match for "${requiredSkill}"`)
 			continue
 		}
 
@@ -259,10 +258,8 @@ const calculateMatchScore = memoize((resume) => {
 
 		if (foundInSkill) {
 			matches.push(requiredSkill)
-			console.log(`Found partial match for "${requiredSkill}" in "${foundInSkill}"`)
 		} else {
 			missingSkills.push(requiredSkill)
-			console.log(`No match found for "${requiredSkill}"`)
 		}
 	}
 
@@ -271,81 +268,70 @@ const calculateMatchScore = memoize((resume) => {
 		? 100
 		: Math.round((matches.length / selectedSkills.size) * 100)
 
-	return {
-		score,
-		matches,
-		missingSkills,
-		hasAllRequiredSkills,
-	}
-})
+	return { score, matches, missingSkills, hasAllRequiredSkills }
+}
 
-// Optimize results display with virtual scrolling for large datasets
+// Render the results table. Works with or without required skills selected.
 const displayResults = debounce((filterMatching = false) => {
+	const hasSkills = selectedSkills.size > 0
 	let displayedResumes = [...parsedResumes]
-	if (filterMatching) {
+
+	if (filterMatching && hasSkills) {
 		displayedResumes = displayedResumes.filter((r) => r.hasAllRequiredSkills)
 	}
 
-	// Sort by match status and matching skills count
 	displayedResumes.sort((a, b) => {
 		if (a.hasAllRequiredSkills !== b.hasAllRequiredSkills) {
 			return b.hasAllRequiredSkills - a.hasAllRequiredSkills
 		}
-		return b.matchingSkills.length - a.matchingSkills.length
+		return (b.matchingSkills || []).length - (a.matchingSkills || []).length
 	})
 
-	// Create summary table if there are skills selected
-	if (selectedSkills.size > 0) {
-		const tableHTML = generateSummaryTable(displayedResumes)
-		summaryTableContainer.innerHTML = tableHTML
-	} else {
-		summaryTableContainer.innerHTML = ''
-	}
-
-	parsedDataDiv.style.display = 'none'
+	summaryTableContainer.innerHTML = generateSummaryTable(displayedResumes, hasSkills)
 }, 100)
 
-// Separate table generation for better maintainability
-function generateSummaryTable(displayedResumes) {
+function generateSummaryTable(displayedResumes, hasSkills) {
+	if (!displayedResumes.length) {
+		return '<div class="summary-table"><p class="no-results">No resumes to display.</p></div>'
+	}
+
+	const headerCells = hasSkills
+		? `<th>Resume File</th><th>Candidate Name</th><th>Contact Info</th>
+		   <th>Matching Skills (${selectedSkills.size} Required)</th><th>Match Score</th>
+		   <th>Missing Skills</th><th>Actions</th>`
+		: `<th>Resume File</th><th>Candidate Name</th><th>Contact Info</th>
+		   <th>Skills Found</th><th>Actions</th>`
+
+	const title = hasSkills ? 'Skills Matching Summary' : 'Parsed Resumes'
+
 	return `
 		<div class="summary-table">
-			<h3>Skills Matching Summary</h3>
+			<h3>${title}</h3>
 			<table>
-				<thead>
-					<tr>
-						<th>Resume File</th>
-						<th>Candidate Name</th>
-						<th>Contact Info</th>
-						<th>Matching Skills (${selectedSkills.size} Required)</th>
-						<th>Match Score</th>
-						<th>Missing Skills</th>
-						<th>Actions</th>
-					</tr>
-				</thead>
+				<thead><tr>${headerCells}</tr></thead>
 				<tbody>
-					${displayedResumes.map(generateTableRow).join('')}
+					${displayedResumes.map((resume, index) => generateTableRow(resume, index, hasSkills)).join('')}
 				</tbody>
 			</table>
 		</div>
 	`
 }
 
-// Separate row generation for better maintainability
-function generateTableRow(resume) {
+function generateTableRow(resume, index, hasSkills) {
 	if (!resume) return ''
 
-	return `
-		<tr class="${resume.hasAllRequiredSkills ? 'full-match' : ''}">
-			<td class="filename">${resume.filename || 'N/A'}</td>
-			<td>${resume.name || 'Unknown'}</td>
-			<td>
-				${resume.email ? `<div>📧 ${resume.email}</div>` : ''}
-				${resume.phone ? `<div>📱 ${resume.phone}</div>` : ''}
-			</td>
+	const colSpan = hasSkills ? 7 : 5
+	const contact = `
+		${resume.email ? `<div>📧 ${escapeHtml(resume.email)}</div>` : ''}
+		${resume.phone ? `<div>📱 ${escapeHtml(resume.phone)}</div>` : ''}
+	`
+
+	const skillCells = hasSkills
+		? `
 			<td>
 				${
 					(resume.matchingSkills || []).length > 0
-						? `<span class="matching-skills">${resume.matchingSkills.join(', ')}</span>`
+						? `<span class="matching-skills">${resume.matchingSkills.map(escapeHtml).join(', ')}</span>`
 						: '<span class="no-match">None</span>'
 				}
 			</td>
@@ -357,44 +343,67 @@ function generateTableRow(resume) {
 			<td>
 				${
 					(resume.missingSkills || []).length > 0
-						? `<span class="missing-skills">${resume.missingSkills.join(', ')}</span>`
+						? `<span class="missing-skills">${resume.missingSkills.map(escapeHtml).join(', ')}</span>`
 						: '<span class="no-missing">None</span>'
 				}
 			</td>
+		`
+		: `
 			<td>
-				<button class="view-details-btn" onclick="toggleResumeDetails('${resume.filename}')">
-					View Details
-				</button>
+				<span class="matching-skills">${
+					(resume.skills || []).length
+						? resume.skills.map(escapeHtml).join(', ')
+						: '<span class="no-match">None detected</span>'
+				}</span>
+			</td>
+		`
+
+	return `
+		<tr class="${hasSkills && resume.hasAllRequiredSkills ? 'full-match' : ''}">
+			<td class="filename">${escapeHtml(resume.filename || 'N/A')}</td>
+			<td>${escapeHtml(resume.name || 'Unknown')}</td>
+			<td>${contact}</td>
+			${skillCells}
+			<td>
+				<button class="view-details-btn" type="button" data-index="${index}">View Details</button>
 			</td>
 		</tr>
-		<tr id="details-${resume.filename.replace(
-			/\./g,
-			'-'
-		)}" class="resume-details" style="display: none;">
-			<td colspan="7">
-				<div class="details-content">
-					${generateDetailsContent(resume)}
-				</div>
+		<tr id="details-${index}" class="resume-details" style="display: none;">
+			<td colspan="${colSpan}">
+				<div class="details-content">${generateDetailsContent(resume)}</div>
 			</td>
 		</tr>
 	`
 }
 
-// Separate details content generation
 function generateDetailsContent(resume) {
 	if (!resume) return ''
+
+	const matchingLower = new Set((resume.matchingSkills || []).map((s) => String(s).toLowerCase()))
 
 	return `
 		<div class="section">
 			<h4>Education</h4>
 			<ul>
-				${(resume.education || []).map((edu) => `<li>${edu.degree || edu}</li>`).join('')}
+				${
+					(resume.education || []).length
+						? (resume.education || [])
+								.map((edu) => `<li>${escapeHtml(edu.degree || edu)}</li>`)
+								.join('')
+						: '<li class="empty">No education details found.</li>'
+				}
 			</ul>
 		</div>
 		<div class="section">
 			<h4>Work Experience</h4>
 			<ul>
-				${(resume.work_experience || []).map((exp) => `<li>${exp.description || exp}</li>`).join('')}
+				${
+					(resume.work_experience || []).length
+						? (resume.work_experience || [])
+								.map((exp) => `<li>${escapeHtml(exp.description || exp)}</li>`)
+								.join('')
+						: '<li class="empty">No work experience found.</li>'
+				}
 			</ul>
 		</div>
 		<div class="section">
@@ -402,38 +411,37 @@ function generateDetailsContent(resume) {
 			<div class="skills-list">
 				${(resume.skills || [])
 					.map(
-						(skill) => `
-					<span class="skill-tag ${
-						(resume.matchingSkills || []).includes(skill.toLowerCase()) ? 'matching' : ''
-					}">${skill}</span>
-				`
+						(skill) =>
+							`<span class="skill-tag ${
+								matchingLower.has(String(skill).toLowerCase()) ? 'matching' : ''
+							}">${escapeHtml(skill)}</span>`
 					)
 					.join('')}
 			</div>
 		</div>
 		${
 			resume.ai_summary
-				? `
-			<div class="section">
-				<h4>AI Summary</h4>
-				<p>${resume.ai_summary}</p>
-			</div>
-		`
+				? `<div class="section"><h4>AI Summary</h4><p>${escapeHtml(resume.ai_summary)}</p></div>`
 				: ''
 		}
 	`
 }
 
-// Optimize details toggle with animation and cleanup
-function toggleResumeDetails(filename) {
-	const detailsRow = document.getElementById(`details-${filename.replace(/\./g, '-')}`)
+// Toggle details via event delegation (the table is re-rendered on each update).
+summaryTableContainer.addEventListener('click', (e) => {
+	const btn = e.target.closest('.view-details-btn')
+	if (!btn) return
+	toggleResumeDetails(btn.dataset.index)
+})
 
-	// Close previously opened details if different from current
+function toggleResumeDetails(index) {
+	const detailsRow = document.getElementById(`details-${index}`)
+	if (!detailsRow) return
+
 	if (lastToggledDetails && lastToggledDetails !== detailsRow) {
 		lastToggledDetails.style.display = 'none'
 	}
 
-	// Toggle current details with smooth animation
 	if (detailsRow.style.display === 'none') {
 		detailsRow.style.display = 'table-row'
 		detailsRow.style.opacity = '0'
@@ -451,11 +459,7 @@ function toggleResumeDetails(filename) {
 	}
 }
 
-// Event Listeners with optimized handlers
-window.addEventListener('load', () => {
-	if (overlay) overlay.style.display = 'none'
-})
-
+// Event Listeners
 fileInput.addEventListener('change', function () {
 	if (handleFiles(this.files)) {
 		this.files = currentFiles.files
@@ -468,13 +472,18 @@ skillInput.addEventListener('keydown', (e) => {
 		e.preventDefault()
 		const skill = skillInput.value.trim().toLowerCase()
 		if (skill && !selectedSkills.has(skill)) {
-			console.log('Adding skill:', skill)
 			selectedSkills.add(skill)
 			addSkillTag(skill)
 			skillInput.value = ''
 			updateMatchingScores()
 		}
 	}
+})
+
+skillTags.addEventListener('click', (e) => {
+	const btn = e.target.closest('button[data-skill]')
+	if (!btn) return
+	removeSkill(btn.dataset.skill)
 })
 
 form.addEventListener('submit', async function (e) {
@@ -490,12 +499,14 @@ form.addEventListener('submit', async function (e) {
 	uploadInProgress = true
 	overlay.style.display = 'flex'
 	resultDiv.style.display = 'none'
+	errorsContainer.innerHTML = ''
 	parsedResumes = []
 	submitButton.disabled = true
 
 	try {
-		const results = await processFiles(files)
+		const { results, errors } = await processFiles(files)
 		parsedResumes = results
+		renderUploadErrors(errors)
 		resultDiv.style.display = 'block'
 		updateMatchingScores()
 	} catch (error) {
@@ -504,6 +515,7 @@ form.addEventListener('submit', async function (e) {
 		overlay.style.display = 'none'
 		submitButton.disabled = false
 		uploadInProgress = false
+		updateFileDisplay()
 	}
 })
 
@@ -511,83 +523,76 @@ showMatchingOnlyCheckbox.addEventListener('change', function () {
 	displayResults(this.checked)
 })
 
-// Optimize file processing with batching
+// Upload all files in a single request; the backend processes them concurrently.
 async function processFiles(files) {
-	const results = []
-	const batchSize = 5
+	const formData = new FormData()
+	Array.from(files).forEach((file) => formData.append('resume', file))
 
-	for (let i = 0; i < files.length; i += batchSize) {
-		const batch = Array.from(files).slice(i, i + batchSize)
-		const batchPromises = batch.map(async (file) => {
-			const formData = new FormData()
-			formData.append('resume', file)
+	submitButton.textContent = `Processing ${files.length} resume${files.length !== 1 ? 's' : ''}...`
 
-			submitButton.textContent = `Processing ${file.name}...`
-			const response = await fetch('/upload', {
-				method: 'POST',
-				body: formData,
-			})
+	const response = await fetch('/upload', { method: 'POST', body: formData })
 
-			if (!response.ok) {
-				const error = await response.json()
-				throw new Error(error.error || `Failed to process ${file.name}`)
-			}
-
-			const data = await response.json()
-
-			// Extract the actual resume data from the response
-			if (!data.results || !Array.isArray(data.results) || data.results.length === 0) {
-				throw new Error(`No valid results found for ${file.name}`)
-			}
-
-			// Get the first result since we're uploading one file at a time
-			const result = data.results[0]
-
-			// Ensure result has all required fields
-			return {
-				filename: file.name,
-				name: result.name || 'Unknown',
-				email: result.email || '',
-				phone: result.phone || '',
-				education: result.education || [],
-				work_experience: result.work_experience || [],
-				skills: result.skills || [],
-				ai_summary: result.ai_summary || '',
-				matchingSkills: [],
-				missingSkills: [],
-				hasAllRequiredSkills: false,
-			}
-		})
-
+	if (!response.ok) {
+		let message = `Upload failed (${response.status})`
 		try {
-			const batchResults = await Promise.all(batchPromises)
-			results.push(...batchResults)
-		} catch (error) {
-			console.error('Error processing batch:', error)
-			// Continue with other batches even if one fails
+			const err = await response.json()
+			message = err.error || message
+		} catch (_) {
+			/* response had no JSON body */
 		}
+		throw new Error(message)
 	}
+
+	const data = await response.json()
+	const results = (data.results || []).map((result) => ({
+		filename: result.filename || 'Unknown',
+		name: result.name || 'Unknown',
+		email: result.email || '',
+		phone: result.phone || '',
+		education: result.education || [],
+		work_experience: result.work_experience || [],
+		skills: result.skills || [],
+		ai_summary: result.ai_summary || '',
+		matchingSkills: [],
+		missingSkills: [],
+		hasAllRequiredSkills: false,
+	}))
 
 	submitButton.textContent = 'Analysis Complete!'
 	setTimeout(() => {
-		submitButton.textContent = `Analyze ${files.length} Resume${files.length !== 1 ? 's' : ''}`
+		submitButton.innerHTML = `<i class="fas fa-robot"></i><span>Analyze ${
+			results.length
+		} Resume${results.length !== 1 ? 's' : ''}</span>`
 	}, 2000)
 
-	return results
+	return { results, errors: data.errors || [] }
+}
+
+function renderUploadErrors(errors) {
+	if (!errors || !errors.length) {
+		errorsContainer.innerHTML = ''
+		return
+	}
+	errorsContainer.innerHTML = `
+		<div class="error-banner">
+			<i class="fas fa-exclamation-triangle"></i>
+			<strong>${errors.length} file${errors.length !== 1 ? 's' : ''} could not be processed:</strong>
+			<ul>${errors.map((err) => `<li>${escapeHtml(err)}</li>`).join('')}</ul>
+		</div>
+	`
 }
 
 function addSkillTag(skill) {
 	const tag = document.createElement('div')
 	tag.className = 'skill-tag'
-	tag.innerHTML = `
-        ${skill}
-        <button type="button" onclick="removeSkill('${skill}')">&times;</button>
-    `
+	tag.innerHTML = `${escapeHtml(skill)}<button type="button" data-skill="${escapeHtml(
+		skill
+	)}">&times;</button>`
 	skillTags.appendChild(tag)
 }
 
 function removeSkill(skill) {
-	selectedSkills.delete(skill.toLowerCase())
+	selectedSkills.delete(String(skill).toLowerCase())
 	updateSkillTags()
 	updateMatchingScores()
 }
@@ -597,14 +602,7 @@ function updateSkillTags() {
 	selectedSkills.forEach(addSkillTag)
 }
 
-function getScoreClass(score) {
-	// Since we now only have matching (100) or non-matching (0)
-	return score === 100 ? 'high' : 'low'
-}
-
 function updateMatchingScores() {
-	if (!parsedResumes.length) return
-
 	parsedResumes.forEach((resume) => {
 		const { score, matches, missingSkills, hasAllRequiredSkills } = calculateMatchScore(resume)
 		resume.matchScore = score
@@ -615,7 +613,7 @@ function updateMatchingScores() {
 
 	const matchingResumes = parsedResumes.filter((r) => r.hasAllRequiredSkills)
 	totalCountSpan.textContent = parsedResumes.length
-	matchCountSpan.textContent = matchingResumes.length
+	matchCountSpan.textContent = selectedSkills.size > 0 ? matchingResumes.length : '—'
 
-	displayResults()
+	displayResults(showMatchingOnlyCheckbox.checked)
 }

@@ -1,11 +1,13 @@
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 import pdfplumber
 import requests
 import spacy
+from docx import Document
 from spacy.language import Language
 
 from config import (
@@ -14,6 +16,7 @@ from config import (
     HF_API_TOKEN,
     HF_API_TIMEOUT,
     PHONE_PATTERN,
+    SECTION_HEADERS,
     SKILLS_NOISE_PATTERN,
     SKILLS_PATTERN,
     SPACY_MODEL,
@@ -37,6 +40,10 @@ except Exception as e:
     logger.error(f"Failed to load spaCy model: {e}")
     raise
 
+# The spaCy pipeline is shared across the upload thread pool; serialize access
+# since a single Language object is not guaranteed to be thread-safe.
+_nlp_lock = threading.Lock()
+
 # Precompiled regex patterns for performance
 email_regex = re.compile(EMAIL_PATTERN)
 phone_regex = re.compile(PHONE_PATTERN)
@@ -48,8 +55,10 @@ skills_noise_regex = re.compile(SKILLS_NOISE_PATTERN, re.IGNORECASE)
 
 # ATS-optimized skill patterns
 SKILL_PATTERNS = [
-    # Programming Languages with versions
-    r'\b(?:Python|Java|JavaScript|TypeScript|C\+\+|C#|Ruby|PHP|Swift|Kotlin|Go|Rust|Scala|R|MATLAB)(?:\s+\d+(?:\.\d+)*)?',
+    # Programming Languages with versions. The trailing (?![A-Za-z]) prevents
+    # partial matches such as "Java" inside "JavaScript" or "Scala" inside
+    # "scalable". Longer names are listed before their prefixes.
+    r'\b(?:JavaScript|TypeScript|Python|Java|C\+\+|C#|Ruby|PHP|Swift|Kotlin|Go|Rust|Scala|MATLAB|R)(?:\s+\d+(?:\.\d+)*)?(?![A-Za-z])',
     
     # Frameworks and Libraries
     r'\b(?:React(?:\.js)?|Angular(?:JS)?|Vue(?:\.js)?|Node(?:\.js)?|Express(?:\.js)?|Django|Flask|Spring|Laravel|TensorFlow|PyTorch|Pandas|NumPy|Scikit[-\s]learn)',
@@ -112,12 +121,76 @@ def extract_text_from_pdf(file_path: Union[str, Path]) -> str:
     """
     try:
         with pdfplumber.open(file_path) as pdf:
-            text = "".join(page.extract_text() or "" for page in pdf.pages)
+            text = "\n".join(page.extract_text() or "" for page in pdf.pages)
             logger.info("Successfully extracted text from PDF")
             return text
     except Exception as e:
         logger.error(f"Failed to extract text from PDF: {e}")
         raise ResumeParserError(f"Failed to extract text from PDF: {e}")
+
+def extract_text_from_docx(file_path: Union[str, Path]) -> str:
+    """Extract text content from a DOCX file.
+
+    Args:
+        file_path: Path to the DOCX file
+
+    Returns:
+        Extracted text content
+
+    Raises:
+        ResumeParserError: If DOCX extraction fails
+    """
+    try:
+        document = Document(str(file_path))
+        parts = [para.text for para in document.paragraphs]
+        # Include table cells, which resumes often use for skills/contact info.
+        for table in document.tables:
+            for row in table.rows:
+                cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                if cells:
+                    parts.append(" | ".join(cells))
+        logger.info("Successfully extracted text from DOCX")
+        return "\n".join(parts)
+    except Exception as e:
+        logger.error(f"Failed to extract text from DOCX: {e}")
+        raise ResumeParserError(f"Failed to extract text from DOCX: {e}")
+
+def extract_text(file_path: Union[str, Path]) -> str:
+    """Dispatch text extraction based on the file extension."""
+    suffix = Path(file_path).suffix.lower()
+    if suffix == ".pdf":
+        return extract_text_from_pdf(file_path)
+    if suffix == ".docx":
+        return extract_text_from_docx(file_path)
+    raise ResumeParserError(f"Unsupported file type: {suffix or 'unknown'}")
+
+def normalize_header(line: str) -> str:
+    """Normalize a line for whole-line section-header matching.
+
+    Strips leading bullets/numbering and trailing punctuation, lowercases, and
+    collapses whitespace so that "  PROJECTS:" and "projects" compare equal.
+    """
+    header = line.strip().lower()
+    header = re.sub(r"^[^a-z]+", "", header)      # leading bullets/numbers/icons
+    header = re.sub(r"[^a-z&)\s]+$", "", header)  # trailing colons/punctuation
+    header = re.sub(r"\s+", " ", header).strip()
+    return header
+
+def detect_section(line: str) -> Optional[str]:
+    """Return the canonical section name if ``line`` is a section header.
+
+    A line only qualifies as a header when the *entire* normalized line matches
+    a known header name and it is short (headers are not full sentences). This
+    avoids misclassifying content lines that merely contain a header keyword
+    (e.g. "Senior Software Engineer ...").
+    """
+    norm = normalize_header(line)
+    if not norm or len(norm.split()) > 4:
+        return None
+    for section, names in SECTION_HEADERS.items():
+        if norm in names:
+            return section
+    return None
 
 def extract_basic_info(text: str) -> Dict[str, str]:
     """Extract basic information (name, email, phone) from text.
@@ -128,7 +201,8 @@ def extract_basic_info(text: str) -> Dict[str, str]:
     Returns:
         Dictionary containing name, email and phone
     """
-    doc = nlp(text)
+    with _nlp_lock:
+        doc = nlp(text)
     info = {"name": "", "email": "", "phone": ""}
     
     # Extract name
@@ -164,138 +238,77 @@ def extract_sections(text: str) -> Dict[str, List[Union[Dict[str, str], str]]]:
     }
     current_section = None
     work_entries = []
-    in_skills_section = False
-    
-    # Debug: Print the entire text
+
     logger.debug("Processing text:\n%s", text)
-    
-    # First pass: Extract skills using ATS patterns
-    all_skills = set()
+
+    # First pass: extract well-known skills using ATS patterns anywhere in the
+    # document. These are merged with section-derived skills below.
+    skills_found = set()
     for pattern in SKILL_PATTERNS:
-        matches = re.finditer(pattern, text, re.IGNORECASE)
-        for match in matches:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
             skill = match.group().strip()
             if len(skill) >= 2 and not skills_noise_regex.search(skill.lower()):
-                all_skills.add(clean_skill(skill))
-                logger.debug(f"Found skill using pattern {pattern}: {skill}")
+                skills_found.add(clean_skill(skill))
+                logger.debug("Found skill using pattern %s: %s", pattern, skill)
 
+    # Second pass: walk lines, tracking the current section by header.
     for line in lines:
         stripped = line.strip()
         if not stripped:
             continue
-        lower_line = stripped.lower()
-        
-        # Debug: Print each line being processed
-        logger.debug("Processing line: %s", stripped)
-        
-        # Detect section headers
-        if any(skill_header in lower_line for skill_header in [
-            "technical skills",
-            "skills",
-            "technologies",
-            "programming languages",
-            "competencies",
-            "expertise",
-            "proficiencies",
-            "technical proficiencies",
-            "tools",
-            "software",
-            "qualifications",
-            "technical expertise",
-            "core competencies",
-            "professional skills",
-            "key skills",
-            "technical skills & tools",
-            "languages & technologies",
-            "professional expertise"
-        ]):
-            current_section = "skills"
-            in_skills_section = True
-            logger.debug("Entered skills section")
-            continue
-        elif any(header in lower_line for header in [
-            "experience",
-            "employment",
-            "work history",
-            "professional background"
-        ]):
-            current_section = "work_experience"
-            in_skills_section = False
-            continue
-        elif "education" in lower_line:
-            current_section = "education"
-            in_skills_section = False
-            continue
-        elif any(new_section in lower_line for new_section in [
-            "interests",
-            "hobbies",
-            "awards",
-            "achievements",
-            "volunteer",
-            "project",
-            "certifications",
-            "languages"
-        ]):
-            in_skills_section = False
-            if "interests" in lower_line or "hobbies" in lower_line:
-                current_section = "hobbies"
-            elif "awards" in lower_line or "achievements" in lower_line:
-                current_section = "awards"
-            elif "volunteer" in lower_line:
-                current_section = "volunteering"
-            elif "project" in lower_line:
-                current_section = "projects"
+
+        # A line that is itself a recognized header switches sections.
+        header_section = detect_section(stripped)
+        if header_section is not None:
+            current_section = header_section
+            logger.debug("Entered section: %s", current_section)
             continue
 
-        # Process sections
-        if current_section == "education" and education_regex.search(lower_line):
-            sections["education"].append({"degree": stripped})
+        lower_line = stripped.lower()
+
+        if current_section == "education":
+            if education_regex.search(lower_line):
+                sections["education"].append({"degree": stripped})
         elif current_section == "work_experience":
             work_entries.append(stripped)
-        elif current_section == "skills" or in_skills_section:
-            # Debug: Log skill line processing
-            logger.debug("Processing potential skill line: %s", stripped)
-            
-            # Extract skills from the line
-            skills = []
-            if ":" in stripped:
-                # Handle "Category: skill1, skill2" format
-                parts = stripped.split(":", 1)
-                skills.extend(s.strip() for s in parts[1].split(","))
-            else:
-                # Handle various formats
-                # Split by common separators
-                for part in re.split(r'[,•⚫·⦁▪▫●○⚪-]|\band\b', stripped):
-                    skill = part.strip()
-                    if skill:
-                        skills.append(skill)
-
-            # Filter and clean skills
-            for skill in skills:
-                skill = skill.strip('() []{}')  # Remove common brackets
-                if (skill and 
-                    len(skill) >= 2 and  # Allow shorter skill names
-                    len(skill.split()) <= 4 and  # Allow slightly longer skill phrases
-                    not skills_noise_regex.search(skill.lower())):
-                    cleaned_skill = clean_skill(skill)
-                    sections["skills"].append(cleaned_skill)
-                    logger.debug("Added skill: %s (cleaned from: %s)", cleaned_skill, skill)
-        
-        elif current_section in ["hobbies", "awards", "volunteering", "projects"]:
+        elif current_section == "skills":
+            skills_found.update(_parse_skill_line(stripped))
+        elif current_section in ("hobbies", "awards", "volunteering", "projects"):
             sections[current_section].append(stripped)
+        # current_section is None or "other": ignore the line.
 
     sections["work_experience"] = combine_work_experience_entries(work_entries)
-    
-    # Clean and normalize skills
-    sections["skills"] = list(set(
-        clean_skill(s) for s in sections["skills"]
+
+    # Clean and normalize the merged skill set.
+    sections["skills"] = sorted(set(
+        clean_skill(s) for s in skills_found
         if s and not skills_noise_regex.search(s.lower())
     ))
-    
-    # Log extracted skills for debugging
+
     logger.info("Final extracted skills: %s", sections["skills"])
-    
+
     return sections
+
+def _parse_skill_line(line: str) -> List[str]:
+    """Extract individual skills from a single line within a skills section."""
+    if ":" in line:
+        # Handle "Category: skill1, skill2" format
+        raw_parts = line.split(":", 1)[1].split(",")
+    else:
+        # Handle various bullet/separator formats
+        raw_parts = re.split(r"[,•⚫·⦁▪▫●○⚪-]|\band\b", line)
+
+    skills = []
+    for part in raw_parts:
+        skill = part.strip().strip("() []{}")
+        if (skill
+                and len(skill) >= 2
+                and len(skill.split()) <= 4
+                and not skills_noise_regex.search(skill.lower())):
+            cleaned = clean_skill(skill)
+            skills.append(cleaned)
+            logger.debug("Added skill: %s (cleaned from: %s)", cleaned, skill)
+    return skills
 
 def combine_work_experience_entries(entries: List[str]) -> List[Dict[str, str]]:
     """Combine work experience entries into coherent descriptions.
@@ -420,7 +433,9 @@ def enhance_with_ai(text: str) -> Dict[str, List[str]]:
         
     api_url = "https://api-inference.huggingface.co/models/dslim/bert-base-NER"
     headers = {"Authorization": f"Bearer {HF_API_TOKEN}"}
-    payload = {"inputs": text[:500], "options": {"wait_for_model": True}}
+    # NER models cap input length; send a larger window than the header alone so
+    # skills mentioned further down the resume can be detected.
+    payload = {"inputs": text[:2000], "options": {"wait_for_model": True}}
     
     try:
         response = requests.post(
@@ -470,7 +485,7 @@ def parse_resume(file_path: Union[str, Path]) -> Dict:
         ResumeParserError: If parsing fails
     """
     try:
-        text = extract_text_from_pdf(file_path)
+        text = extract_text(file_path)
         resume_data = extract_basic_info(text)
         sections = extract_sections(text)
         ai_enhancement = enhance_with_ai(text)

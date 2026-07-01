@@ -6,6 +6,8 @@ node_modules/
 
 # Ignore environment variable files
 .env
+*.env
+*.env.*
 
 # Ignore build directories
 dist/
@@ -25,6 +27,7 @@ Thumbs.db
 
 # Ignore coverage reports
 coverage/
+.pytest_cache/
 
 # Ignore dependency directories
 vendor/
@@ -41,7 +44,8 @@ __pycache__/
 
 # Virtual environment directories
 venv/
-env/
+.env/
 
 # User uploads (if stored locally)
 uploads/
+
